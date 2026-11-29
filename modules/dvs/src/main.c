@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 
 #define DVS_RETRY_INITIAL_MS 2000U
@@ -182,7 +183,7 @@ static void dvs_stop_check(struct i2c_client *client) {
   cancel_delayed_work_sync(&dvs->check_work);
 }
 
-static void dvs_remove(struct i2c_client *client) {
+static void dvs_remove_common(struct i2c_client *client) {
   struct dvs_data *dvs = i2c_get_clientdata(client);
   dvs_stop_check(client);
 
@@ -191,6 +192,17 @@ static void dvs_remove(struct i2c_client *client) {
 
   dev_info(&client->dev, "DVS driver removed\n");
 }
+
+/* LAB04: the same source also builds for the board's vendor 5.10 kernel,
+ * where i2c_driver.remove still returns int (void since 6.1). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+static void dvs_remove(struct i2c_client *client) { dvs_remove_common(client); }
+#else
+static int dvs_remove(struct i2c_client *client) {
+  dvs_remove_common(client);
+  return 0;
+}
+#endif
 
 /* Must match the compatible string in the Device Tree. */
 static const struct of_device_id dvs_of_match[] = {{.compatible = "nrv,rc1s"},
@@ -203,7 +215,12 @@ static struct i2c_driver dvs_driver = {
             .name = "dvs",
             .of_match_table = dvs_of_match,
         },
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     .probe = dvs_probe,
+#else
+    /* LAB04: before 6.3 the one-argument probe is .probe_new */
+    .probe_new = dvs_probe,
+#endif
     .remove = dvs_remove,
     .shutdown = dvs_stop_check,
 };
