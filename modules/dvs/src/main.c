@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 
 #define DVS_RETRY_INITIAL_MS 2000U
@@ -26,6 +27,11 @@
 
 #define DVS_ADDR_PAD_CONTROL 0x303B
 
+/* LAB01: tag for every log line added in this lab, so `dmesg | grep LAB01`
+ * shows only the evidence printed by this change.
+ */
+#define LAB_TAG "[LAB01 bbozzokke] "
+
 struct dvs_data {
   struct i2c_client *client;
   struct gpio_desc *reset_gpio;
@@ -38,6 +44,36 @@ struct dvs_data {
   bool ready;
 };
 
+/*
+ * LAB01: write one byte to a 16-bit sensor register and read it back.
+ * Returns 0 with *readback filled, or a negative errno if either I2C
+ * transfer fails. Comparing the two values is left to the caller.
+ */
+static int dvs_write_verify(struct dvs_data *dvs, u16 reg, u8 value,
+                            u8 *readback) {
+  u8 address[] = MAKE_I2C_ADDR(reg);
+  struct i2c_msg write_msg[] = {I2C_WRITE(dvs->client->addr, address, value)};
+  struct i2c_msg read_msg[] = {
+      I2C_READ(dvs->client->addr, address, readback, sizeof(*readback))};
+  int ret;
+
+  ret = i2c_transfer(dvs->client->adapter, write_msg, ARRAY_SIZE(write_msg));
+  if (ret != ARRAY_SIZE(write_msg)) {
+    dev_err(&dvs->client->dev,
+            LAB_TAG "Failed to send i2c: reg=0x%04x ret=%d\n", reg, ret);
+    return ret < 0 ? ret : -EIO;
+  }
+
+  ret = i2c_transfer(dvs->client->adapter, read_msg, ARRAY_SIZE(read_msg));
+  if (ret != ARRAY_SIZE(read_msg)) {
+    dev_err(&dvs->client->dev,
+            LAB_TAG "Failed to recv i2c: reg=0x%04x ret=%d\n", reg, ret);
+    return ret < 0 ? ret : -EIO;
+  }
+
+  return 0;
+}
+
 static void dvs_check_work(struct work_struct *work) {
   struct dvs_data *dvs =
       container_of(to_delayed_work(work), struct dvs_data, check_work);
@@ -47,6 +83,7 @@ static void dvs_check_work(struct work_struct *work) {
   if (dvs->stopping)
     goto out;
 
+  dev_info(&dvs->client->dev, LAB_TAG "reset start (RSTN low for 100 us)\n");
   // Drive RSTN high before asserting reset.
   gpiod_set_value_cansleep(dvs->reset_gpio, 0);
   // Assert reset by driving the active-low RSTN pin low.
@@ -57,36 +94,24 @@ static void dvs_check_work(struct work_struct *work) {
   gpiod_set_value_cansleep(dvs->reset_gpio, 0);
   // Wait at least t2 (10 us) before the first I2C transaction.
   udelay(10);
+  dev_info(&dvs->client->dev, LAB_TAG "reset end (RSTN high, SW standby)\n");
 
   static u8 initial_value = 0xAA; /* 0b10101010 */
-  u8 readback_value = -1;
+  u8 readback_value = 0xFF;
+  int ret;
 
-  u8 address[] = MAKE_I2C_ADDR(DVS_ADDR_PAD_CONTROL);
-  int ret = 0;
-  struct i2c_msg write_reg_msg[] = {
-      I2C_WRITE(dvs->client->addr, address, initial_value)};
-  ret = i2c_transfer(dvs->client->adapter, write_reg_msg,
-                     ARRAY_SIZE(write_reg_msg));
-  if (ret != ARRAY_SIZE(write_reg_msg)) {
-    dev_err(&dvs->client->dev, "Failed to send i2c\n");
+  ret = dvs_write_verify(dvs, DVS_ADDR_PAD_CONTROL, initial_value,
+                         &readback_value);
+  if (ret)
     goto retry;
-  }
-  struct i2c_msg readback_reg_msg[] = {I2C_READ(
-      dvs->client->addr, address, &readback_value, sizeof(readback_value))};
-  ret = i2c_transfer(dvs->client->adapter, readback_reg_msg,
-                     ARRAY_SIZE(readback_reg_msg));
-  if (ret != ARRAY_SIZE(readback_reg_msg)) {
-    dev_err(&dvs->client->dev, "Failed to recv i2c\n");
-    goto retry;
-  }
 
-  dev_dbg(&dvs->client->dev, "I2C readback: wrote=0x%02x read=0x%02x\n",
-          initial_value, readback_value);
+  dev_info(&dvs->client->dev, LAB_TAG "wrote=0x%02x read=0x%02x\n",
+           initial_value, readback_value);
   if (initial_value != readback_value) {
   retry:
-    dev_dbg(&dvs->client->dev,
-            "DVS not ready or register corrupted; retry in %u ms\n",
-            dvs->retry_delay_ms);
+    dev_info(&dvs->client->dev,
+             LAB_TAG "DVS not ready (ret=%d); retry in %u ms\n", ret,
+             dvs->retry_delay_ms);
     // Keep RSTN low until the next attempt.
     gpiod_set_value_cansleep(dvs->reset_gpio, 1);
     /* Retry after 2, 4, 8, 16, 30, 30... seconds; stop after success. */
@@ -137,6 +162,8 @@ static int dvs_probe(struct i2c_client *client) {
   dvs->ready = false;
 
   dev_info(&client->dev, "DVS driver loaded\n");
+  dev_info(&client->dev, LAB_TAG "probe: addr=0x%02x adapter=%s\n",
+           client->addr, client->adapter->name);
 
   // Check the device immediately, then retry with exponential backoff.
   schedule_delayed_work(&dvs->check_work, 0);
@@ -156,7 +183,7 @@ static void dvs_stop_check(struct i2c_client *client) {
   cancel_delayed_work_sync(&dvs->check_work);
 }
 
-static void dvs_remove(struct i2c_client *client) {
+static void dvs_remove_common(struct i2c_client *client) {
   struct dvs_data *dvs = i2c_get_clientdata(client);
   dvs_stop_check(client);
 
@@ -165,6 +192,17 @@ static void dvs_remove(struct i2c_client *client) {
 
   dev_info(&client->dev, "DVS driver removed\n");
 }
+
+/* LAB04: the same source also builds for the board's vendor 5.10 kernel,
+ * where i2c_driver.remove still returns int (void since 6.1). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+static void dvs_remove(struct i2c_client *client) { dvs_remove_common(client); }
+#else
+static int dvs_remove(struct i2c_client *client) {
+  dvs_remove_common(client);
+  return 0;
+}
+#endif
 
 /* Must match the compatible string in the Device Tree. */
 static const struct of_device_id dvs_of_match[] = {{.compatible = "nrv,rc1s"},
@@ -177,7 +215,12 @@ static struct i2c_driver dvs_driver = {
             .name = "dvs",
             .of_match_table = dvs_of_match,
         },
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     .probe = dvs_probe,
+#else
+    /* LAB04: before 6.3 the one-argument probe is .probe_new */
+    .probe_new = dvs_probe,
+#endif
     .remove = dvs_remove,
     .shutdown = dvs_stop_check,
 };
